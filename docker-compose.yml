@@ -1,0 +1,104 @@
+version: "3.9"
+
+services:
+  # ── Redis (broker + cache) ──────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: contaflow_redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+
+  # ── FastAPI Backend ─────────────────────────────────────
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: contaflow_backend
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    volumes:
+      - ./backend:/app
+      - screenshots:/app/screenshots
+      - logs:/app/logs
+    depends_on:
+      redis:
+        condition: service_healthy
+    command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+    restart: unless-stopped
+
+  # ── Celery Worker (executa robôs) ───────────────────────
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: contaflow_worker
+    env_file:
+      - .env
+    volumes:
+      - ./backend:/app
+      - screenshots:/app/screenshots
+      - logs:/app/logs
+      - /dev/shm:/dev/shm  # Necessário para Playwright/Chromium
+    depends_on:
+      redis:
+        condition: service_healthy
+    command: >
+      celery -A workers.celery_app worker
+      --loglevel=info
+      --queues=robots,recorder,codegen
+      --concurrency=4
+    environment:
+      - DISPLAY=:99
+    restart: unless-stopped
+
+  # ── Celery Beat (agendador) ─────────────────────────────
+  beat:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: contaflow_beat
+    env_file:
+      - .env
+    volumes:
+      - ./backend:/app
+    depends_on:
+      redis:
+        condition: service_healthy
+    command: >
+      celery -A workers.celery_app beat
+      --scheduler redbeat.RedBeatScheduler
+      --loglevel=info
+    restart: unless-stopped
+
+  # ── Flower (monitor Celery) ─────────────────────────────
+  flower:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: contaflow_flower
+    ports:
+      - "5555:5555"
+    env_file:
+      - .env
+    depends_on:
+      - redis
+      - worker
+    command: >
+      celery -A workers.celery_app flower
+      --port=5555
+    restart: unless-stopped
+
+volumes:
+  redis_data:
+  screenshots:
+  logs:
